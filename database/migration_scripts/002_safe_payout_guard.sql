@@ -1,0 +1,65 @@
+-- Optional migration proposal: Prevent GENERATE_MONTHLY_PAYOUT from overwriting already PAID rows.
+-- Review carefully and run manually ONLY after backing up and approving the change.
+
+CREATE OR REPLACE PROCEDURE GENERATE_MONTHLY_PAYOUT (
+    P_PAYOUT_MONTH IN DATE
+)
+IS
+BEGIN
+    MERGE INTO INSTRUCTOR_PAYOUTS IP
+    USING (
+        SELECT
+            C.INSTRUCTOR_ID,
+            TRUNC(P.PAYMENT_DATE, 'MM') AS PAYOUT_MONTH,
+            SUM(P.PAYMENT_AMOUNT) AS TOTAL_REVENUE,
+            I.REVENUE_SHARE_PCT,
+            SUM(P.REFUND_AMOUNT) AS TOTAL_REFUNDS
+        FROM PAYMENTS P
+        JOIN ENROLMENTS E
+            ON P.ENROLMENT_ID = E.ENROLMENT_ID
+        JOIN COURSES C
+            ON E.COURSE_ID = C.COURSE_ID
+        JOIN INSTRUCTORS I
+            ON C.INSTRUCTOR_ID = I.INSTRUCTOR_ID
+        WHERE P.PAYMENT_STATUS IN ('SUCCESS', 'REFUNDED')
+          AND P.PAYMENT_DATE >= TRUNC(P_PAYOUT_MONTH, 'MM')
+          AND P.PAYMENT_DATE < ADD_MONTHS(TRUNC(P_PAYOUT_MONTH, 'MM'), 1)
+        GROUP BY
+            C.INSTRUCTOR_ID,
+            TRUNC(P.PAYMENT_DATE, 'MM'),
+            I.REVENUE_SHARE_PCT
+    ) S
+    ON (
+        IP.INSTRUCTOR_ID = S.INSTRUCTOR_ID
+        AND IP.PAYOUT_MONTH = S.PAYOUT_MONTH
+    )
+    WHEN MATCHED THEN
+        UPDATE SET
+            IP.TOTAL_REVENUE = S.TOTAL_REVENUE,
+            IP.REVENUE_SHARE_PCT = S.REVENUE_SHARE_PCT,
+            IP.REFUND_AMOUNT = S.TOTAL_REFUNDS,
+            IP.PAYOUT_AMOUNT = (S.TOTAL_REVENUE * S.REVENUE_SHARE_PCT / 100) - S.TOTAL_REFUNDS
+        WHERE IP.PAYOUT_STATUS <> 'PAID'
+    WHEN NOT MATCHED THEN
+        INSERT (
+            INSTRUCTOR_ID,
+            PAYOUT_MONTH,
+            TOTAL_REVENUE,
+            REVENUE_SHARE_PCT,
+            REFUND_AMOUNT,
+            PAYOUT_AMOUNT,
+            PAYOUT_STATUS
+        )
+        VALUES (
+            S.INSTRUCTOR_ID,
+            S.PAYOUT_MONTH,
+            S.TOTAL_REVENUE,
+            S.REVENUE_SHARE_PCT,
+            S.TOTAL_REFUNDS,
+            (S.TOTAL_REVENUE * S.REVENUE_SHARE_PCT / 100) - S.TOTAL_REFUNDS,
+            'PENDING'
+        );
+
+    COMMIT;
+END;
+/
